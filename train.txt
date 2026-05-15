@@ -1,0 +1,554 @@
+'''
+	策略训练代码：格式py
+    所有的角度都是弧度制
+'''
+
+import gymnasium as gym
+from gymnasium import spaces
+import mujoco,os,time,torch,random
+import mujoco.viewer
+import numpy as np
+import matplotlib.pyplot as plt
+from torch import nn
+from torch.distributions import Categorical,Normal
+from torch import optim
+from torch.utils.tensorboard import SummaryWriter
+
+# 修复 MuJoCo 渲染问题
+os.environ['MUJOCO_GL'] = 'glfw'
+print("MuJoCo 版本：", mujoco.__version__)
+
+# ==================== 路径配置（保持你原来的路径不变） ====================
+save_xml_path = r"I:/workplace/01LargeProject/Pendulum/SolidWorks_URDF_Export/sim2real_single/urdf/sim2real_single.xml"
+
+
+# ==================== 全局配置 ====================
+name='ppo_hierarchical_control_single_pendulum'
+
+iter_num=0  #全局迭代次数
+
+class config:
+    pwm_period = 10_000  # μs
+    timestep = 0.0005  # 仿真子步 0.5ms
+    control_period = 0.01  # 10ms 控制周期
+
+    #环境内置参数
+    max_step=50    #单轮最大交互步数
+    max_torque=0.0285    #最大力矩
+
+    # 域随机化范围（训练时生效，测试时固定）
+    domain_randomization = True
+    torque_scale_range = (0.9, 1.1)  # 转矩倍率
+    mass_scale_range = (0.8, 1.2)    # 质量倍率
+    damping_range = (1e-8, 0.003)  # 阻尼范围
+    friction_range = (1e-8, 0.02)      # 摩擦范围
+
+    seed = 0
+    log_path = '05re/logs/' + name + time.strftime('%Y%m%d-%H%M%S')
+    model_path = f"05re/best_policy_{name}_"
+
+    state_dim = 0
+    act_dim = 0
+    hidden_dim1 = 32
+    hidden_dim2 = 32
+
+    total_steps = 20_0000   #总的交互步数 复杂任务推荐更高
+    test_num = 5
+    eval_interval = 10000
+    steps_per_update = 1024  #每次更新收集的轨迹长度
+
+    device = 'cpu'
+    discrete = False
+
+    # 学习率相关参数
+    lr = 3e-4     #最大学习率
+    lr_decay = 0.85
+    lr_step_interval = 50000
+    lr_min = 1e-5   #最小学习率
+
+    #梯度剪裁和gae相关参数
+    clip_ratio = 0.15
+    gamma = 0.99
+    lam = 0.95
+    ent_coef = 0.0001    #熵系数  简单任务不用很大 万分之一
+    vf_coef = 0.5
+    max_grad_norm = 0.5
+    update_epochs = 8     #收集一次数据 训练几次
+    batch_size = 64
+
+    # 在线归一化增量更新参数
+    warm_steps = 1000    #预热的在线更新统计量
+    mu = 0
+    std = 0
+
+    #PD控制器参数
+    kp=20
+    kd=2
+    base_target=0  #基础控制角度
+    action_scale=0.5   #动作缩放 不让姿态变化的太快
+
+class single_pendulum_env(gym.Env):
+    def __init__(self,render_mode=None):
+        super().__init__()
+        self.model = mujoco.MjModel.from_xml_path(save_xml_path)
+        self.data = mujoco.MjData(self.model)
+        self.model.opt.timestep = config.timestep   #步进周期
+        self.original_mass = self.model.body_mass[1].copy()
+        # 动作空间
+        self.action_space = gym.spaces.Box( low=-1, high=1, shape=(1,), dtype=np.float32)
+
+        # 观测空间：角度正余弦 + 角速度1个 = 3维
+        self.observation_space = spaces.Box( low=-np.inf, high=np.inf, shape=(3,), dtype=np.float32)
+
+        self.render_mode = render_mode
+        self.viewer = None
+
+        self.current_step = 0  # 步数计数器
+
+    def _get_obs(self):   #暴露观测空间 杆子1和2的位置 杆子1和2的角速度
+        # 原始角度 + 角速度
+        qpos = self.data.qpos  # [θ1]
+        qvel = self.data.qvel  # [θ1_dot]
+
+        # ===================== ✅ 角度 → cos / sin =====================
+        cos1 = np.cos(qpos[0])
+        sin1 = np.sin(qpos[0])
+
+        # 观测数据
+        obs = np.array([ cos1, sin1,qvel[0]], dtype=np.float32)
+        return obs
+
+    # ---------------- Gymnasium 接口：reset ----------------
+    def reset(self, seed=None, options=None):
+        super().reset(seed=seed)
+        # 域随机化（仅训练时开启）
+        if config.domain_randomization:
+            # 随机化质量
+            self.model.body_mass[1] =self.original_mass * np.random.uniform(*config.mass_scale_range)
+            # 随机化阻尼
+            self.model.dof_damping[0] = np.random.uniform(*config.damping_range)
+            # 随机化摩擦
+            self.model.geom_friction[0, 0] = np.random.uniform(*config.friction_range)
+            # 随机化转矩倍率
+            self.torque_scale = np.random.uniform(*config.torque_scale_range)
+
+        mujoco.mj_resetData(self.model, self.data)
+        self.data.qpos[:] = np.random.uniform(-1.0, 1.0, self.model.nq)  #杆子12的位置随机
+        self.data.qvel[0] = np.random.uniform(-0.1, 0.1)     #初始角速度
+        self.current_step = 0
+
+
+        return self._get_obs(), {}  # 多返回一个 info dict
+
+    def step(self, action):
+        self.current_step+=1
+
+        target_theta = action*config.action_scale   #动作缩放
+        current_theta = self.data.qpos[0]
+        current_omega = self.data.qvel[0]
+
+        # 3. PD控制器计算期望力矩（用config里的kp/kd）
+        duty = config.kp * (target_theta - current_theta) - config.kd * current_omega
+        duty_clip=np.clip(duty, -255, 255)
+
+        on_time = int(abs(duty_clip) / 255.0 * config.pwm_period)
+
+        terminated = False
+        obs = self._get_obs()  # 初始状态（本周期开始前）
+
+        # 2. 一个控制周期由多个仿真子步组成（2ms 一步，共5步凑成10ms）
+        for step_i in range( int(config.control_period/config.timestep) ):  # 控制周期/仿真时间步
+            elapsed_us = step_i * config.timestep*1000  # 本子步开始时刻 ms
+
+            if elapsed_us < on_time:  # 判断本子步期间电机的状态（模拟PWM逻辑）
+                # 导通期间，根据占空比符号决定方向
+                if duty_clip > 0:
+                    self.data.ctrl[0] = config.max_torque  # 正力矩（使用辨识出的最大力矩值）
+                elif duty_clip < 0:
+                    self.data.ctrl[0] = -config.max_torque
+                else:
+                    self.data.ctrl[0] = 0.0
+            elif elapsed_us < config.pwm_period:
+                # 关断期间，刹车（等同于你的 brake() ）
+                # 仿真中用短接制动：设置非常大的阻尼或直接设0力矩并依靠摩擦，这里简单设0.0
+                self.data.ctrl[0] = 0.0
+            else:
+                # 超出周期？不会发生，这里安全处理
+                self.data.ctrl[0] = 0.0
+
+            # 推进物理 2ms
+            mujoco.mj_step(self.model, self.data)
+
+            # 检查终止
+            obs = self._get_obs()
+            if obs[0] < 0.1:  # cos(theta) < 0.1 即倒下了
+                terminated = True
+                break
+
+        # 奖励函数：平衡倒立摆
+        up_reward = obs[0]
+        survive_reward = 0.5
+        control_cost = 0.005 * (obs[2] ** 2)
+        reward = up_reward + survive_reward - control_cost
+
+        # 终止条件
+        if terminated and self.current_step>10:
+            reward -= 5
+        if obs[0] > 0.98:
+            reward += 0.2
+        else:
+            reward -= 0.1
+
+        truncated = self.current_step >= config.max_step  # 超时截断（可开启）
+
+        # 渲染
+        if self.render_mode == "human":
+            self.render()
+
+        return obs, reward, terminated, truncated, {'height':obs[0]}  # 标准5返回值
+
+    def render(self):
+        if self.viewer is None:
+            self.viewer = mujoco.viewer.launch_passive(self.model, self.data)
+        self.viewer.sync()
+
+    def close(self):
+        if self.viewer:
+            self.viewer.close()
+
+env = single_pendulum_env()
+config.state_dim = env.observation_space.shape[0]
+config.act_dim = env.action_space.shape[0] if isinstance(env.action_space, gym.spaces.Box) else env.action_space.n
+config.discrete = isinstance(env.action_space, gym.spaces.Discrete)
+env.close()
+
+class ActorCritic(nn.Module):
+    """独立策略与价值网络，共享特征提取层（工业常用）"""
+    def __init__(self):
+        super().__init__()
+        # 特征提取
+        self.feature = nn.Sequential(
+            nn.Linear(config.state_dim, config.hidden_dim1),nn.ReLU(),
+            nn.Linear(config.hidden_dim1, config.hidden_dim2),nn.ReLU(),
+        )
+        # Actor
+        self.actor_mean = nn.Sequential(nn.Linear(config.hidden_dim2, config.act_dim)
+                                        )
+        if not config.discrete: # 连续动作：可学习 log std，保证每个维度独立
+            self.log_std = nn.Parameter(torch.zeros(config.act_dim))
+        # Critic
+        self.critic = nn.Linear(config.hidden_dim2, 1)
+
+        # 初始化
+        for m in self.modules():
+            if isinstance(m, nn.Linear):
+                nn.init.orthogonal_(m.weight, gain=np.sqrt(2))
+                nn.init.constant_(m.bias, 0.0)
+
+    def forward(self, x):
+        feat = self.feature(x)
+        value = self.critic(feat)
+        mean = self.actor_mean(feat)
+        if config.discrete:
+            return mean, value    # 类别 logits
+        else:
+            return mean, self.log_std.expand_as(mean), value
+
+    def get_action(self, obs, action=None):
+        """采样动作并计算对数概率，用于收集数据"""
+        if config.discrete:
+            logits, value = self.forward(obs)
+            dist = Categorical(logits=logits)
+            if action is None:
+                action = dist.sample()
+            log_prob = dist.log_prob(action)
+        else:
+            mean, log_std, value = self.forward(obs)
+            std = log_std.exp()
+            dist = Normal(mean, std)
+            if action is None:
+                action = dist.sample()
+            log_prob = dist.log_prob(action).sum(-1)  # 多维动作求和
+        return action, log_prob, value
+
+    def evaluate(self, obs, action):
+        """更新时评估新旧策略对数概率与熵"""
+        if config.discrete:
+            logits, value = self.forward(obs)
+            dist = Categorical(logits=logits)
+            log_prob = dist.log_prob(action)
+            entropy = dist.entropy()
+        else:
+            mean, log_std, value = self.forward(obs)
+            std = log_std.exp()
+            dist = Normal(mean, std)
+            log_prob = dist.log_prob(action).sum(-1)
+            entropy = dist.entropy().sum(-1)
+        return log_prob, entropy, value
+
+class PPO:
+    def __init__(self):
+        self.policy = ActorCritic().to(config.device)
+        self.optimizer = optim.Adam(self.policy.parameters(), lr=config.lr, eps=1e-5)
+    def update(self, buffer):
+        """buffer 包含若干 transition 的列表"""
+        # 解包为张量
+        obs = torch.tensor(np.stack(buffer.obs), dtype=torch.float32, device=config.device)
+        acts = torch.tensor(np.stack(buffer.act), device=config.device)
+        returns = torch.tensor(buffer.returns, dtype=torch.float32, device=config.device)
+        advantages = torch.tensor(buffer.advantages, dtype=torch.float32, device=config.device)
+        old_log_probs = torch.tensor(buffer.log_prob, dtype=torch.float32, device=config.device)
+        values = torch.tensor(buffer.value, dtype=torch.float32, device=config.device)
+
+        # 归一化优势（工业常用技巧，加速收敛）
+        advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
+
+        dataset_size = len(obs)
+        indices = np.arange(dataset_size)
+
+        for _ in range(config.update_epochs):
+            np.random.shuffle(indices)  #索引打乱
+            for start in range(0, dataset_size, config.batch_size):  #间隔batchsize挑选一个索引
+                end = start + config.batch_size
+                idx = indices[start:end]
+                batch = (obs[idx], acts[idx], returns[idx],
+                         advantages[idx], old_log_probs[idx], values[idx])
+
+                # 计算新策略的对数概率、熵、价值
+                new_log_prob, entropy, new_value = self.policy.evaluate(batch[0], batch[1])
+
+                # 策略损失（PPO clip）
+                ratio = torch.exp(new_log_prob - batch[4])
+                surr1 = ratio * batch[3]
+                surr2 = torch.clamp(ratio, 1.0 - config.clip_ratio, 1.0 + config.clip_ratio) * batch[3]
+                actor_loss = -torch.min(surr1, surr2).mean()
+
+                # 价值损失（clipped）
+                value_pred = batch[5]
+                value_target = batch[2]
+                # 价值裁剪，防止 V 剧烈震荡
+                value_clipped = value_pred + (new_value.squeeze() - value_pred).clamp(-config.clip_ratio, config.clip_ratio)
+                value_loss_clipped = (value_clipped - value_target).pow(2)
+                value_loss_unclipped = (new_value.squeeze() - value_target).pow(2)
+                critic_loss = 0.5 * torch.max(value_loss_unclipped, value_loss_clipped).mean()
+
+                # 总损失
+                loss = actor_loss + config.vf_coef * critic_loss - config.ent_coef * entropy.mean()
+
+                self.optimizer.zero_grad()
+                loss.backward()
+                nn.utils.clip_grad_norm_(self.policy.parameters(), config.max_grad_norm)
+                self.optimizer.step()
+
+class RolloutBuffer:
+    def __init__(self):
+        self.obs = []
+        self.act = []
+        self.log_prob = []
+        self.value = []
+        self.reward = []
+        self.done = []
+        self.returns = None
+        self.advantages = None
+
+    def store(self, obs, act, log_prob, value, reward, done):
+        self.obs.append(obs)
+        self.act.append(act)
+        self.log_prob.append(log_prob)
+        self.value.append(value)
+        self.reward.append(reward)
+        self.done.append(done)
+
+    def compute_gae(self, next_value):
+        """GAE 计算优势与回报"""
+        rewards = np.array(self.reward)
+        dones = np.array(self.done)
+        values = np.array(self.value)
+        values = np.append(values, next_value)
+
+        gae = 0
+        self.advantages = np.zeros_like(rewards)
+        for t in reversed(range(len(rewards))):
+            delta = rewards[t] + config.gamma * values[t + 1] * (1 - dones[t]) - values[t]
+            gae = delta + config.gamma * config.lam * (1 - dones[t]) * gae
+            self.advantages[t] = gae
+
+        self.returns = self.advantages + np.array(self.value)
+
+    def clear(self):
+        self.__init__()
+
+class Normalize:
+    def __init__(self):
+        self.mean = np.zeros((config.state_dim,))
+        self.std = np.zeros((config.state_dim,))
+        self.stdd = np.zeros((config.state_dim,))
+        self.n = 0
+
+    def __call__(self, x):
+        x = np.asarray(x)
+        self.n += 1
+        if self.n == 1:
+            self.mean = x
+        else:
+            old_mean = self.mean.copy()
+            self.mean = old_mean + (x - old_mean) / self.n
+            self.stdd = self.stdd + (x - old_mean) * (x - self.mean)
+        if self.n > 1:
+            self.std = np.sqrt(self.stdd / (self.n - 1))
+        else:
+            self.std = self.mean
+        x = x - self.mean
+        x = x / (self.std + 1e-8)
+        x = np.clip(x, -5, +5)
+        return x,self.mean,self.std
+
+def lr_schedule(steps):
+    if steps%config.lr_step_interval==0:
+        config.lr=max(config.lr_min,config.lr*config.lr_decay)
+
+def train():
+    # 随机种子
+    torch.manual_seed(config.seed)
+    np.random.seed(config.seed)
+    random.seed(config.seed)
+
+    agent = PPO()
+    buffer = RolloutBuffer()
+
+    writer = SummaryWriter(config.log_path)
+    obs, _ = env.reset(seed=config.seed)
+    episode_reward = 0
+    episode_length = 0
+    global_step = 0
+
+    best_eval = -float('inf')
+
+    online_norm=Normalize()
+
+    while global_step < config.total_steps:
+        # 收集数据
+        for _ in range(config.steps_per_update):
+            # obs_norm,config.mu,config.std=online_norm(obs)
+            obs_norm=obs
+            with torch.no_grad():
+                act, log_prob, value = agent.policy.get_action(
+                    torch.tensor(obs_norm, dtype=torch.float32, device=config.device).unsqueeze(0)
+                )
+            # 环境交互
+            next_obs, reward, terminated, truncated, info = env.step(
+                act.cpu().numpy().squeeze() if not config.discrete else act.item()
+            )
+            done = terminated or truncated
+            # 存储
+            buffer.store(obs_norm, act.squeeze(0).cpu().numpy(),
+                         log_prob.item(), value.item(), reward, done)
+
+            episode_reward += reward
+            episode_length += 1
+            obs = next_obs
+
+            if done:
+                writer.add_scalar("train/episode_reward", episode_reward, global_step)
+                writer.add_scalar("train/episode_length", episode_length, global_step)
+                print(f'步数：{global_step} | 回合奖励和：{episode_reward:.3f} | 回合长度：{episode_length} | ')
+                obs, _ = env.reset()
+                episode_reward, episode_length = 0, 0
+
+            global_step += 1
+            global iter_num
+
+            # 评估（可选）
+            if global_step>2000 and global_step % random.randint(10050,10053) == 1:
+                eval_reward =  evaluate_and_visualize(render=True)
+                writer.add_scalar("eval/mean_reward", eval_reward, global_step)
+                if eval_reward > best_eval:
+                    best_eval = eval_reward
+                    save_dict = {
+                        "policy_state_dict": agent.policy.state_dict(),  # 网络参数
+                        "mu":config.mu,
+                        'std':config.std,
+                    }
+                    torch.save(save_dict, config.model_path+f'best.pt')
+
+            if global_step >= config.total_steps:
+                save_dict = {
+                    "policy_state_dict": agent.policy.state_dict(),  # 网络参数
+                    "mu": config.mu,
+                    'std': config.std,
+                }
+                torch.save(save_dict, config.model_path + f'best.pt')
+                break
+
+        # 最后一步的价值（若未终止）
+        with torch.no_grad():
+            _, _, next_value = agent.policy.get_action(
+                torch.tensor(obs, dtype=torch.float32, device=config.device).unsqueeze(0)
+            )
+        buffer.compute_gae(next_value.item())
+
+        # PPO 更新
+        agent.update(buffer) if global_step >config.warm_steps else None
+        buffer.clear()
+        iter_num+=1
+
+    env.close()
+    writer.close()
+    print(f"Training finished. Best eval reward: {best_eval:.2f}")
+
+
+def evaluate_and_visualize(render=False):
+    # 加载：同时读取网络参数 + config参数
+    if os.path.exists(config.model_path+f'best.pt'):
+        checkpoint = torch.load(config.model_path+f'best.pt', map_location=config.device)
+    else:
+       return np.array([0])
+
+    # 初始化网络
+    agent = PPO()
+    agent.policy.load_state_dict(checkpoint["policy_state_dict"])
+    agent.policy.eval()
+
+    # 加载训练好的config参数（解决报错关键！）
+    mu =0     #test_config.mu
+    std =1    #test_config.std
+    env_mode = "human" if render else None
+    test_env = single_pendulum_env(render_mode=env_mode)
+    rewards = []
+
+    for ep in range(config.test_num):
+        obs, _ = test_env.reset()
+        ep_reward = 0
+        done = False
+        step = 0
+
+        while not done:
+            obs_norm = (obs - mu) / (std + 1e-8)
+            with torch.no_grad():
+                obs_tensor = torch.tensor(obs_norm, dtype=torch.float32, device=config.device).unsqueeze(0)
+                act,_,_ = agent.policy.forward(obs_tensor)
+                print(f'当前角度sin:{obs[0]} 动作是:{act}')
+                action = act.cpu().numpy().squeeze()
+
+            obs, reward, terminated, truncated, _ = test_env.step(action)
+            done = terminated or truncated
+            ep_reward += reward
+            step += 1
+
+            if render:
+                time.sleep(0.05)  # 可视化时放慢速度
+
+        rewards.append(ep_reward)
+        if render:
+            print(f"Episode {ep + 1}: 奖励 = {ep_reward:.2f}, 步数 = {step}")
+
+    test_env.close()
+    if render:
+        print(f"{'=' * 40}\n可视化结束 best_reward:{np.mean(rewards)}")
+    return np.mean(rewards)
+
+if __name__ == "__main__":
+    train()
+    reward=evaluate_and_visualize(render=True)
+
+    print("\n✅ 全部完成！你可以用生成的 pendulum_best_params.yaml 进行后续的域随机化训练了。")

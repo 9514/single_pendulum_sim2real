@@ -1,0 +1,93 @@
+#include <Encoder.h>
+const int conPin1=4;
+const int conPin2=5;
+const int EncoderPin1=2;
+const int EncoderPin2=3;
+
+// 1. 你的编码器专属参数（已确认）
+const int ENCODER_PPR = 28;                 // AB相4倍频：7脉冲/相 × 4 = 28计数/圈
+const int GEAR_RATIO = 10;                  // 减速比10（你已确认）
+Encoder myEnc(EncoderPin1, EncoderPin2);    // C1(A相)→D4，C2(B相)→D5（AB相核心）
+
+// 2. 变量
+long encoderCount = 0;            // AB相总计数（4倍频后）
+float outputAngle = 0.0;          // 输出轴实际角度（你要的核心值） 增量角度
+float OutputAngle=0.0;             // 限制在-180~180°的角度 
+
+String response = "0";   //返回给上位机的信号 
+String cmd = "";        //从上位机接受的指令 执行的指令 
+int communicate_count = 0;
+
+// ========== 软件PWM相关变量 ==========
+const unsigned long PWM_PERIOD = 10000;     // PWM周期 10ms = 10000微秒
+unsigned long now=0;                        //当前时间 
+unsigned long lastPwmToggle = 0;             // 上次电平切换的时间戳（微秒）
+long pidOutput=0;               //上位机映射后的驱动时间 
+// ==========================================
+
+// 3. 电机控制（纯电平驱动，匹配你的H桥）
+void forward() {digitalWrite(conPin1,HIGH);digitalWrite(conPin2,LOW);}
+void backward() {digitalWrite(conPin1,LOW);digitalWrite(conPin2,HIGH);}
+void brake() {digitalWrite(conPin1, HIGH);digitalWrite(conPin2, HIGH);}  // 刹车
+void coast() {digitalWrite(conPin1, LOW);digitalWrite(conPin2, LOW);}   // 滑行（快速衰减模式）——对应真值表 00
+
+
+// 4. 读取输出轴角度（核心：AB相计数+减速比）
+void readOutputAngle() {
+  encoderCount = myEnc.read();  // 读取AB相4倍频计数
+  outputAngle = (float)encoderCount / ENCODER_PPR * 360 / GEAR_RATIO;   // 公式：(AB相计数 / 28) × 360° ÷ 10 = 输出轴角度
+  OutputAngle = fmod(outputAngle, 360.0); // 先取模0~360°
+  if (OutputAngle >= 180) { OutputAngle -= 360; // 181°→-179°，350°→-10°
+  } 
+  else if (OutputAngle <= -180) { OutputAngle +=360; // 防止负数取模异常
+  }
+}
+
+void setup() {
+  pinMode(conPin1, OUTPUT);
+  pinMode(conPin2, OUTPUT);
+  Serial.begin(115200);
+  while (!Serial);
+  myEnc.write(0);   // 初始角度0°
+  lastPwmToggle = micros();   // 让第一个 PWM 周期从此刻开始
+}
+
+const float LIMIT_ANGLE=90; 
+
+void loop() {
+
+  // 1. 接收占空比指令（非阻塞）
+  if (Serial.available()) {
+    cmd = Serial.readStringUntil('\n');  //上位机发送的-255~255的字符型指令 
+    cmd.trim();
+    pidOutput = cmd.toInt();   // 直接转为整数，支持负数
+    communicate_count += 1;
+  }
+
+  float driveTime=abs(pidOutput);  //驱动时间 
+
+  while(true)
+  {
+    now=micros();          //时间微秒μs
+    if (now - lastPwmToggle < driveTime) {
+      if (pidOutput > 1) forward();
+      else if (pidOutput < -1) backward();
+      else coast();   // 或 brake()，但 coast() 更接近零力矩
+                                        }
+    else if (now - lastPwmToggle <PWM_PERIOD) {coast();}
+    else {
+          lastPwmToggle=now;
+
+          readOutputAngle(); // 实时读取角度
+
+          if (OutputAngle > LIMIT_ANGLE) {pidOutput = -random(150, 255); } // 负向，大小随机10~60
+ 
+          else if (OutputAngle < -LIMIT_ANGLE) {pidOutput = random(150, 255);}    // 如果角度超过负向限位，强制给正向占空比
+      
+          response = String(pidOutput) + "|" + String(OutputAngle, 3) + "|" +String(communicate_count) + "|" + String(now);
+          Serial.println(response);
+          break;
+        }
+  }
+
+}

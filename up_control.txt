@@ -1,0 +1,215 @@
+'''
+    单摆 上位机控制代码
+	py文件
+'''
+
+import serial, time, ctypes, os, csv,torch
+from torch import nn
+import torch.optim as optim
+import numpy as np
+from torch.distributions import Categorical, Normal
+
+name="best_policy_ppo_hierarchical_control_single_pendulum_best.pt"
+class config():
+    pwm_period = 10_000  # μs
+    #gae参数
+    gamma = 0.999
+    lambd= 0.96
+
+    #网络参数
+    state_dim=3
+    act_dim=1
+    hidden_dim1=32
+    hidden_dim2=32
+    l2_rate=0.001
+
+    horizon= 2048
+    epsilon=0.2    #概率范围
+    batch_size= 128
+    iter_max=500     #迭代次数
+    device= 'cpu'
+    MAX_STEP=1000
+
+    #熵系数
+    ent_coef=0.01
+
+    #在线归一化更新参数
+    mu=0
+    std=0
+    log_dir='sim2real/logs/'+name + time.strftime("%Y%m%d_%H%M%S")
+    model_path='./'+name
+
+    control_period=0.01   #单位s 10ms
+
+    #学习率参数
+    lr_decay=0.95
+    lr_actor = 0.0003
+    lr_critic = 0.0003
+    lr_min=1e-5
+    lr_step_interval=500
+    target_height=1
+    target_num=100   #每100轮的平均高度
+
+    pre_norm_episodes=10
+    action_list = [-1, 0, 1]  # 动作0,1,2 分别对应的发送值
+    max_step=50
+
+    #通信参数
+    bode_fre=115200  #通信频率
+
+    #任务参数
+    discrete=False
+
+    # PD控制器参数
+    kp = 150
+    kd = 2
+    base_target = 0  # 基础控制角度
+    action_scale = 0.8  # 动作缩放 不让姿态变化的太快
+
+class ActorCritic(nn.Module):
+    """独立策略与价值网络，共享特征提取层（工业常用）"""
+    def __init__(self):
+        super().__init__()
+        # 特征提取
+        self.feature = nn.Sequential(
+            nn.Linear(config.state_dim, config.hidden_dim1),nn.ReLU(),
+            nn.Linear(config.hidden_dim1, config.hidden_dim2),nn.ReLU(),
+        )
+        # Actor
+        self.actor_mean = nn.Sequential(nn.Linear(config.hidden_dim2, config.act_dim)
+                                        )
+        if not config.discrete: # 连续动作：可学习 log std，保证每个维度独立
+            self.log_std = nn.Parameter(torch.zeros(config.act_dim))
+        # Critic
+        self.critic = nn.Linear(config.hidden_dim2, 1)
+
+        # 初始化
+        for m in self.modules():
+            if isinstance(m, nn.Linear):
+                nn.init.orthogonal_(m.weight, gain=np.sqrt(2))
+                nn.init.constant_(m.bias, 0.0)
+
+    def forward(self, x):
+        feat = self.feature(x)
+        value = self.critic(feat)
+        mean = self.actor_mean(feat)
+        if config.discrete:
+            return mean, value    # 类别 logits
+        else:
+            return mean, self.log_std.expand_as(mean), value
+
+    def get_action(self, obs, action=None):
+        """采样动作并计算对数概率，用于收集数据"""
+        if config.discrete:
+            logits, value = self.forward(obs)
+            dist = Categorical(logits=logits)
+            if action is None:
+                action = dist.sample()
+            log_prob = dist.log_prob(action)
+        else:
+            mean, log_std, value = self.forward(obs)
+            std = log_std.exp()
+            dist = Normal(mean, std)
+            if action is None:
+                action = dist.sample()
+            log_prob = dist.log_prob(action).sum(-1)  # 多维动作求和
+        return action, log_prob, value
+
+    def evaluate(self, obs, action):
+        """更新时评估新旧策略对数概率与熵"""
+        if config.discrete:
+            logits, value = self.forward(obs)
+            dist = Categorical(logits=logits)
+            log_prob = dist.log_prob(action)
+            entropy = dist.entropy()
+        else:
+            mean, log_std, value = self.forward(obs)
+            std = log_std.exp()
+            dist = Normal(mean, std)
+            log_prob = dist.log_prob(action).sum(-1)
+            entropy = dist.entropy().sum(-1)
+        return log_prob, entropy, value
+
+def is_admin(): #是否是管理员权限运行
+    try:
+        return ctypes.windll.shell32.IsUserAnAdmin()
+    except:
+        return False
+
+def build_state(angle1,  w1):
+    """
+    angle1, : 弧度制
+    w1      : rad/s
+    返回训练时使用的6维观测向量：
+    [cos(θ1), sin(θ1),  θ1_dot ]
+    """
+    return np.array([np.cos(angle1), np.sin(angle1),w1], dtype=np.float32)
+
+if __name__ == "__main__":
+
+    #创建推理网络
+    ppo_policy =ActorCritic()
+
+    #加载参数
+    checkpoint = torch.load(config.model_path, map_location=config.device)
+    ppo_policy.load_state_dict(checkpoint["policy_state_dict"])
+    config.mu = checkpoint["mu"]
+    config.std = checkpoint["std"]
+
+    ser = serial.Serial("COM3", config.bode_fre, timeout=0.01)
+    try:
+        print(f"PID: {os.getpid()}, 管理员: {is_admin()}")
+        time.sleep(2)
+        ser.reset_input_buffer()
+        ser.reset_output_buffer()
+
+        last_angle1 = 0.0        #训练角度为rad
+        last_time=502008         #单位s
+
+        # 先发送初始命令，获取初始状态
+        init_cmd = str(0)
+        ser.write((init_cmd + "\n").encode())
+        time.sleep(0.005)
+
+        while True:# 取指令：循环切换
+            # 读取回传
+            if ser.in_waiting > 0:
+                response = ser.readline().decode('utf-8').strip()
+                if not response:
+                    continue
+                print(f"Arduino：{response}")
+                # 解析数据
+                parts = [p.strip() for p in response.split("|")]
+                command = parts[0]
+                angle1 = np.deg2rad ( float(parts[1]) )   #角度转弧度制
+                current_time = float(parts[3]) / 1000_000 #单位s
+
+                # 计算角速度
+                w1 = (angle1 - last_angle1) / (current_time-last_time)
+                last_angle1 = angle1
+
+                # 构建当前状态（上一时刻执行动作后到达的状态）
+                state = build_state(angle1, w1)
+                state_tensor = torch.FloatTensor(state).unsqueeze(0).to(config.device)
+
+                # 模型选择动作
+                with torch.no_grad():
+                    action,_,_ = ppo_policy.forward(state_tensor)
+
+                # 发送动作
+                target_theta = action * config.action_scale  # 动作缩放
+
+                # PD控制器计算期望力矩（用config里的kp/kd）
+                duty = config.kp * (target_theta - angle1) - config.kd * w1
+                duty_clip = np.clip(duty, -255, 255)
+                on_time = int(duty_clip / 255.0 * config.pwm_period)
+                cmd = str( on_time )
+                ser.write((cmd + "\n").encode())
+
+                last_time = current_time
+
+    except Exception as e:
+        print('错误:', e)
+    finally:
+        ser.close()
+        print("串口已关闭")

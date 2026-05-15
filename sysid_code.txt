@@ -1,0 +1,106 @@
+'''
+	系统辨识代码，用于计算惯量，阻尼，差不多就行，单摆比较简单，且sim2real是解耦的
+'''
+import numpy as np
+import matplotlib.pyplot as plt
+
+# ==================== 读取 ====================
+DATA_FILE = "sysid_data.txt"
+records = []
+with open(DATA_FILE, 'r') as f:
+    for line in f:
+        line = line.strip()
+        if not line or '|' not in line:
+            continue
+        parts = line.split('|')
+        try:
+            duty = float(parts[0])
+            angle_deg = float(parts[1])    # 角度（度）
+            timestamp_us = float(parts[3])  # 微秒时间戳
+            records.append([timestamp_us, duty, angle_deg])
+        except:
+            continue
+
+data = np.array(records)
+t_raw = (data[:, 0] - data[0, 0]) / 1e6  # 时间（秒），相对于第一条记录
+duty_raw = data[:, 1]  #占空比
+theta_raw = np.deg2rad(data[:, 2])  # 角度转为弧度
+
+# ==================== 平滑和裁剪 ====================
+def moving_average(x, win=5):
+    if win < 3: return x
+    return np.convolve(x, np.ones(win)/win, mode='same')
+
+# 初始角速度（先用原始时间算一次，后面会重算）
+omega_raw = np.gradient(theta_raw, np.mean(np.diff(t_raw)))
+omega_raw = moving_average(omega_raw, 5)
+
+# 裁剪中间 80% 数据
+n = len(t_raw)
+start = int(n * 0.1)
+end = int(n * 0.9)
+t = t_raw[start:end]
+duty = duty_raw[start:end]
+theta = theta_raw[start:end]
+
+# 裁剪后重算 dt 和 omega
+dt = np.mean(np.diff(t))
+omega = np.gradient(theta, dt)
+omega = moving_average(omega, 5)
+
+# ==================== 最小二乘 ====================
+omega_k = omega[:-1]
+theta_k = theta[:-1]
+u_k = duty[:-1]
+omega_next = omega[1:]
+y = (omega_next - omega_k) / dt
+
+X = np.column_stack([omega_k, np.sin(theta_k), u_k])
+coeff, _, _, _ = np.linalg.lstsq(X, y, rcond=None)
+a1_raw, a0_raw, b0 = coeff
+
+a1 = -abs(a1_raw)       # 强制 a1 为负（阻尼项）
+a0 = -abs(a0_raw)       # 强制 a0 为负（重力项）
+b0 = b0
+
+print(f"a1={a1:.4f}, a0={a0:.4f}, b0={b0:.7f}")
+
+# 物理参数
+m=0.01213
+g=9.8
+l=92/1000
+MGL =m*g*l   # 改成你的真实值  0.1962
+I_est = -MGL / a0 if abs(a0)>1e-4 else 0.1
+I_est=1.55562e-05
+Kt = b0 * I_est
+b_damp = -a1 * I_est
+
+print(f"I={I_est:.6f} kgm², b={b_damp:.6f} Nms/rad, Kt={Kt:.3e} Nm/占空比")
+print(f"最大力矩(占空比255): {Kt*255:.4f} Nm")
+
+# ==================== 验证绘图 ====================
+omega_pred = omega_k + dt * (a1*omega_k + a0*np.sin(theta_k) + b0*u_k)
+
+plt.figure(figsize=(12,6))
+plt.subplot(3,1,1)
+plt.plot(t, np.rad2deg(theta))
+plt.ylabel('角度 (°)')
+plt.title('真实角度')
+plt.grid()
+
+plt.subplot(3,1,2)
+plt.plot(t[:-1], omega[:-1], label='真实角速度')
+plt.plot(t[:-1], omega_pred, '--', label='模型预测')
+plt.ylabel('ω (rad/s)')
+plt.legend()
+plt.grid()
+
+plt.subplot(3,1,3)
+plt.step(t, duty, where='post')
+plt.ylabel('占空比')
+plt.xlabel('时间 (s)')
+plt.grid()
+plt.tight_layout()
+plt.show()
+
+print('done')
